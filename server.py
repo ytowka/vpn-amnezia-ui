@@ -161,10 +161,27 @@ def recover():
     for key, item in list(state().items()):
         mutate(key, 'delete' if item.get('deleting') else 'disable')
 
+def endpoint_config():
+    """The configured entry IPv4 and a fixed port or inclusive port range."""
+    value = os.getenv('VPN_ENDPOINT', '178.236.242.31:4956')
+    match = re.fullmatch(r'([^:]+):([0-9]{1,5})(?:-([0-9]{1,5}))?', value)
+    try:
+        if not match:
+            raise ValueError()
+        host = str(ipaddress.IPv4Address(match[1]))
+        first, last = int(match[2]), int(match[3] or match[2])
+        if not 1 <= first <= last <= 65535:
+            raise ValueError()
+    except ValueError:
+        raise ValueError('VPN_ENDPOINT: ожидается IPv4:порт или IPv4:начало-конец (1–65535)') from None
+    return host, first, last
+
 def create_client(name):
     with LOCK:
-        endpoint = os.getenv('VPN_ENDPOINT', '178.236.242.31:4956').split(':')
-        result = subprocess.run(['python3', str(ROOT/'awg_core.py'), name, '--template', os.getenv('CLIENT_TEMPLATE','/root/template.conf'), '--out-dir', str(CLIENTS), '--container',CONTAINER, '--server-conf', CONF, '--ru-ip', endpoint[0], '--ru-port',endpoint[1]], capture_output=True, text=True, timeout=90)
+        host, first, last = endpoint_config()
+        # Choose once at creation. Downloads return the saved file unchanged.
+        port = first + secrets.randbelow(last-first+1) if first != last else first
+        result = subprocess.run(['python3', str(ROOT/'awg_core.py'), name, '--template', os.getenv('CLIENT_TEMPLATE','/root/template.conf'), '--out-dir', str(CLIENTS), '--container',CONTAINER, '--server-conf', CONF, '--ru-ip', host, '--ru-port',str(port)], capture_output=True, text=True, timeout=90)
         if result.returncode:
             raise ValueError('Не удалось создать клиента: проверьте уникальность имени и серверный шаблон')
         return (CLIENTS/(name+'.conf')).read_bytes()
@@ -326,6 +343,7 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == '__main__':
     os.umask(0o077)
+    endpoint_config()  # Reject invalid settings before starting any VPN work.
     STATE.mkdir(mode=0o700, parents=True, exist_ok=True)
     with locked(): recover()
     MONITOR.start()

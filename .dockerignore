@@ -9,3 +9,5 @@
 !static/**
 !tests/
 !tests/*.py
+!docs/
+!docs/*.sh

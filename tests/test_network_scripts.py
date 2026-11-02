@@ -112,7 +112,7 @@ class NetworkScriptsTest(unittest.TestCase):
             path.chmod(0o755)
         self.env = dict(os.environ, PATH=f'{self.bin}:{os.environ["PATH"]}',
                         MOCK_STATE=str(self.state_path), MOCK_LOG=str(self.log_path))
-        for key in ('TRANSIT_IP', 'ENTER_IPV6', 'EXIT_IP', 'EXIT_IPV6', 'PORT', 'IFACE'):
+        for key in ('TRANSIT_IP', 'ENTER_IPV6', 'EXIT_IP', 'EXIT_IPV6', 'PORT', 'IFACE', 'ENTRY_PORTS', 'EXIT_PORT'):
             self.env.pop(key, None)
         for script in SCRIPTS:
             source = (ROOT / 'docs' / script).read_text()
@@ -160,6 +160,46 @@ class NetworkScriptsTest(unittest.TestCase):
         self.run_script(SCRIPTS[0], 'delete')
         self.assertEqual(self.state()['rules'], [unrelated])
         self.assertTrue((self.directory / 'sysctl/99-amnezia-transit.conf').exists())
+
+    def test_range_mapping_and_independent_deletion(self):
+        self.existing_tunnel()
+        self.run_script(SCRIPTS[0], 'add')
+        legacy = self.state()['rules'].copy()
+        mapping = dict(ENTRY_PORTS='20000:40000', EXIT_PORT='4955')
+        self.run_script(SCRIPTS[0], 'add', **mapping)
+        rules = [r for r in self.state()['rules'] if r not in legacy]
+        self.assertEqual(len(rules), 4)
+        for rule in rules:
+            if rule[2] == 'PREROUTING':
+                self.assertEqual(rule[rule.index('--dport')+1], '20000:40000')
+                self.assertEqual(rule[rule.index('--to-destination')+1], '94.241.173.190:4955')
+            else:
+                self.assertEqual(rule[rule.index('--ctorigdst')+1], '178.236.242.31')
+                self.assertEqual(rule[rule.index('--ctorigdstport')+1], '20000:40000')
+                port = '--sport' if '--sport' in rule else '--dport'
+                self.assertEqual(rule[rule.index(port)+1], '4955')
+                self.assertEqual(rule[rule.index('--ctdir')+1], 'REPLY' if port == '--sport' else 'ORIGINAL')
+        self.run_script(SCRIPTS[0], 'add', ENTRY_PORTS='20000-40000', EXIT_PORT='04955')
+        self.assertEqual(len(self.state()['rules']), 8)
+        self.run_script(SCRIPTS[0], 'add', ENTRY_PORTS='41000:42000', EXIT_PORT='4955')
+        second = [r for r in self.state()['rules'] if r not in rules + legacy]
+        self.assertEqual(len(second), 4)
+        self.run_script(SCRIPTS[0], 'delete', **mapping)
+        self.run_script(SCRIPTS[0], 'delete', **mapping)
+        self.assertEqual(self.state()['rules'], second + legacy)
+        self.run_script(SCRIPTS[0], 'delete', ENTRY_PORTS='41000-42000', EXIT_PORT='4955')
+        self.assertEqual(self.state()['rules'], legacy)
+
+    def test_separate_single_entry_and_exit_ports(self):
+        self.existing_tunnel()
+        self.run_script(SCRIPTS[0], 'add', ENTRY_PORTS='30000', EXIT_PORT='4955')
+        rules = self.state()['rules']
+        self.assertEqual(len(rules), 4)
+        dnat = next(r for r in rules if r[2] == 'PREROUTING')
+        self.assertEqual(dnat[dnat.index('--dport')+1], '30000')
+        self.assertEqual(dnat[dnat.index('--to-destination')+1], '94.241.173.190:4955')
+        self.run_script(SCRIPTS[0], 'delete', ENTRY_PORTS='30000:30000', EXIT_PORT='4955')
+        self.assertEqual(self.state()['rules'], [])
 
     def test_tunnel_lifecycles_both_roles(self):
         for script, remote_ip, local6, remote6 in (
@@ -227,6 +267,13 @@ class NetworkScriptsTest(unittest.TestCase):
         for script, action, params in (
                 (SCRIPTS[0], 'add', {'PORT': '0'}),
                 (SCRIPTS[0], 'add', {'PORT': '65536'}),
+                (SCRIPTS[0], 'add', {'ENTRY_PORTS': '40000:20000'}),
+                (SCRIPTS[0], 'add', {'ENTRY_PORTS': '0:40000'}),
+                (SCRIPTS[0], 'add', {'ENTRY_PORTS': '20000:65536'}),
+                (SCRIPTS[0], 'delete', {'ENTRY_PORTS': '20000:40000:50000'}),
+                (SCRIPTS[0], 'delete', {'ENTRY_PORTS': ''}),
+                (SCRIPTS[0], 'delete', {'EXIT_PORT': '1:2'}),
+                (SCRIPTS[0], 'delete', {'EXIT_PORT': '65536'}),
                 (SCRIPTS[0], 'delete', {'TRANSIT_IP': '999.1.1.1'}),
                 (SCRIPTS[0], 'delete', {'EXIT_IP': '178.236.242.31'}),
                 (SCRIPTS[1], 'up', {'ENTER_IPV6': 'bad'}),
